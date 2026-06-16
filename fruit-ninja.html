@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>FRUIT SLASH</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Fredoka+One&display=swap');
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; -webkit-user-select:none; }
+  html, body {
+    width:100%; height:100%;
+    overflow:hidden;
+    background:#111;
+    font-family:'Fredoka One', cursive;
+    touch-action:none;
+  }
+  #gameCanvas {
+    position:fixed;
+    top:0; left:50%;
+    transform:translateX(-50%);
+    display:block;
+    touch-action:none;
+  }
+  #overlay {
+    position:fixed; inset:0;
+    display:flex; flex-direction:column;
+    align-items:center; justify-content:center;
+    gap:16px; z-index:10;
+    background:rgba(0,0,0,0.92);
+  }
+  #overlay h1 { font-size:clamp(30px,9vw,48px); color:#ff6b35; text-shadow:0 0 25px #ff6b35; }
+  #overlay p { font-size:clamp(13px,3.5vw,17px); color:#ffffff88; text-align:center; line-height:1.9; }
+  .play-btn {
+    font-family:'Fredoka One',cursive;
+    font-size:22px; padding:16px 48px;
+    background:#ff6b35; border:none;
+    border-radius:50px; color:#fff;
+    cursor:pointer; box-shadow:0 0 30px #ff6b3577;
+    -webkit-tap-highlight-color:transparent;
+  }
+  .play-btn:active { transform:scale(0.95); }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<div id="overlay">
+  <div style="font-size:72px">🍉</div>
+  <h1>FRUIT SLASH</h1>
+  <p>SWIPE ACROSS FRUITS TO SLASH 🗡️<br>AVOID BOMBS 💣<br>3 MISSES = GAME OVER</p>
+  <button class="play-btn" onclick="startGame()">PLAY</button>
+</div>
+
+<script>
+// ── canvas setup ─────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+const OL     = document.getElementById('overlay');
+
+let W, H;
+function resize() {
+  W = Math.min(window.innerWidth, 480);
+  H = window.innerHeight;
+  canvas.width  = W;
+  canvas.height = H;
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ── state ────────────────────────────────────────
+let fruits, blade, score, lives, missed, combo, comboTimer;
+let splats, popTexts, particles;
+let spawnTimer, spawnEvery;
+let running, raf;
+let lastPt;
+let audioCtx;
+let frame = 0;
+
+const FRUIT_LIST = ['🍎','🍊','🍋','🍇','🍓','🍑','🍍','🥭','🍉','🍈'];
+const COLORS = {
+  '🍎':'#ff3333','🍊':'#ff8800','🍋':'#ffee00','🍇':'#9933ff',
+  '🍓':'#ff2244','🍑':'#ffaa44','🍍':'#ffcc00','🥭':'#ff6600',
+  '🍉':'#ff4466','🍈':'#88ee44','💣':'#555'
+};
+
+// ── audio ────────────────────────────────────────
+function getAC() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+function snd_slash() {
+  try {
+    const a = getAC();
+    const buf = a.createBuffer(1, ~~(a.sampleRate * 0.07), a.sampleRate);
+    const d   = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++)
+      d[i] = (Math.random() * 2 - 1) * Math.exp(-i / d.length * 18) * 0.8;
+    const s = a.createBufferSource(); s.buffer = buf;
+    const g = a.createGain();
+    g.gain.setValueAtTime(0.7, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.07);
+    s.connect(g); g.connect(a.destination); s.start();
+  } catch(e){}
+}
+function snd_bomb() {
+  try {
+    const a = getAC(), o = a.createOscillator(), g = a.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(120, a.currentTime);
+    o.frequency.exponentialRampToValueAtTime(30, a.currentTime + 0.5);
+    g.gain.setValueAtTime(0.6, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.5);
+    o.connect(g); g.connect(a.destination);
+    o.start(); o.stop(a.currentTime + 0.5);
+  } catch(e){}
+}
+function snd_miss() {
+  try {
+    const a = getAC(), o = a.createOscillator(), g = a.createGain();
+    o.type = 'sine'; o.frequency.value = 220;
+    g.gain.setValueAtTime(0.3, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.25);
+    o.connect(g); g.connect(a.destination);
+    o.start(); o.stop(a.currentTime + 0.25);
+  } catch(e){}
+}
+
+// ── init ─────────────────────────────────────────
+function init() {
+  fruits=[]; blade=[]; splats=[]; popTexts=[]; particles=[];
+  score=0; lives=3; missed=0; combo=0; comboTimer=0;
+  spawnTimer=0; spawnEvery=70;
+  running=true; frame=0;
+  lastPt=null;
+}
+
+function startGame() {
+  OL.style.display='none';
+  init();
+  cancelAnimationFrame(raf);
+  loop();
+}
+
+// ── spawn ─────────────────────────────────────────
+function spawnFruit() {
+  const isBomb = Math.random() < 0.13;
+  const emoji  = isBomb ? '💣' : FRUIT_LIST[~~(Math.random() * FRUIT_LIST.length)];
+  const r      = W * 0.072;
+  const x      = r * 1.5 + Math.random() * (W - r * 3);
+  // natural arc: launch from bottom, random upward power
+  const power  = H * (0.022 + Math.random() * 0.014);
+  const vx     = (Math.random() - 0.5) * 3.5;
+  fruits.push({
+    x, y: H + r,
+    vx, vy: -power,
+    r, emoji, isBomb,
+    rot: Math.random() * 360,
+    rotSpd: (Math.random() - 0.5) * 9,
+    sliced: false,
+    alpha: 1
+  });
+}
+
+// ── slash detection ───────────────────────────────
+function trySlice(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  if (len < 4) return;
+
+  fruits.forEach(f => {
+    if (f.sliced) return;
+    // closest point on segment to fruit center
+    const t = Math.max(0, Math.min(1, ((f.x-x1)*dx + (f.y-y1)*dy) / (len*len)));
+    const cx = x1 + t*dx - f.x;
+    const cy = y1 + t*dy - f.y;
+    if (Math.sqrt(cx*cx + cy*cy) < f.r * 0.9) {
+      f.sliced = true;
+      if (f.isBomb) {
+        snd_bomb();
+        lives--;
+        combo = 0; comboTimer = 0;
+        spawnPop(f.x, f.y - f.r, '💥 BOMB!', '#ff4400');
+        spawnParts(f.x, f.y, '#ff4400', 16);
+        splats.push({ x:f.x, y:f.y, r:0, maxR:f.r*2.5, col:'#ff440033', a:0.6 });
+      } else {
+        snd_slash();
+        score++;
+        combo++;
+        comboTimer = 75;
+        const col = COLORS[f.emoji] || '#fff';
+        splats.push({ x:f.x, y:f.y, r:0, maxR:f.r*2.2, col:col+'44', a:0.8 });
+        spawnParts(f.x, f.y, col, 12);
+        if (combo >= 3) {
+          spawnPop(f.x, f.y - f.r, `${combo}x COMBO!`, combo>=5?'#ff6bff':'#ffdd00');
+          score += combo - 1;
+        } else {
+          spawnPop(f.x, f.y - f.r, '+1', '#ffffff');
+        }
+      }
+    }
+  });
+}
+
+function spawnParts(x, y, col, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = Math.random() * 5 + 2;
+    particles.push({ x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s - 1, life:1, col, r:Math.random()*4+1.5 });
+  }
+}
+function spawnPop(x, y, txt, col) {
+  popTexts.push({ x, y, txt, col, life:1 });
+}
+
+// ── update ────────────────────────────────────────
+function update() {
+  frame++;
+
+  // combo decay
+  if (comboTimer > 0) comboTimer--;
+  else combo = 0;
+
+  // spawn
+  spawnTimer++;
+  if (spawnTimer >= spawnEvery) {
+    spawnTimer = 0;
+    spawnEvery = Math.max(32, 70 - score * 1.4);
+    spawnFruit();
+    if (score > 6  && Math.random() < 0.45) spawnFruit();
+    if (score > 18 && Math.random() < 0.28) spawnFruit();
+  }
+
+  // fruit physics
+  const G_acc = 0.42;
+  fruits.forEach(f => {
+    f.vy += G_acc;
+    f.x  += f.vx;
+    f.y  += f.vy;
+    f.rot += f.rotSpd;
+    if (f.sliced) f.alpha = Math.max(0, f.alpha - 0.06);
+  });
+
+  // miss check
+  fruits.forEach(f => {
+    if (f.sliced || f.isBomb) return;
+    if (f.y > H + f.r + 10) {
+      f.sliced = true;
+      missed++;
+      snd_miss();
+      spawnPop(f.x, H - 40, 'MISS!', '#ff3333');
+      if (missed >= 3) { running = false; endGame(); }
+    }
+  });
+
+  // cleanup
+  fruits    = fruits.filter(f => f.y < H + 120 && f.alpha > 0);
+  splats    = splats.filter(s => s.a > 0);
+  particles = particles.filter(p => p.life > 0);
+  popTexts  = popTexts.filter(t => t.life > 0);
+
+  // update fx
+  splats.forEach(s => { if (s.r < s.maxR) s.r += 4; s.a -= 0.012; });
+  particles.forEach(p => { p.x+=p.vx; p.y+=p.vy; p.vy+=0.15; p.life-=0.032; });
+  popTexts.forEach(t => { t.y -= 1.6; t.life -= 0.026; });
+
+  // blade decay
+  if (blade.length > 16) blade.shift();
+}
+
+// ── draw ──────────────────────────────────────────
+function draw() {
+  // background gradient cycling
+  const hue = (frame * 0.18) % 360;
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, `hsl(${hue},28%,9%)`);
+  bg.addColorStop(1, `hsl(${(hue+55)%360},28%,5%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // splats
+  splats.forEach(s => {
+    ctx.save();
+    ctx.globalAlpha = s.a;
+    ctx.fillStyle = s.col;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  });
+
+  // particles
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = p.life * 0.9;
+    ctx.fillStyle = p.col;
+    ctx.shadowColor = p.col; ctx.shadowBlur = 6;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  });
+
+  // fruits
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  fruits.forEach(f => {
+    ctx.save();
+    ctx.globalAlpha = f.alpha;
+    ctx.translate(f.x, f.y);
+    ctx.rotate(f.rot * Math.PI / 180);
+    const fs = f.r * 2.1;
+    ctx.font = `${fs}px serif`;
+    ctx.fillText(f.emoji, 0, 0);
+    ctx.restore();
+  });
+
+  // blade trail
+  if (blade.length > 1) {
+    for (let i = 1; i < blade.length; i++) {
+      const t = i / blade.length;
+      ctx.save();
+      ctx.globalAlpha = t * 0.85;
+      ctx.strokeStyle = `hsl(${(hue+190)%360},100%,78%)`;
+      ctx.lineWidth   = t * 8;
+      ctx.lineCap     = 'round';
+      ctx.lineJoin    = 'round';
+      ctx.shadowColor = `hsl(${(hue+190)%360},100%,78%)`;
+      ctx.shadowBlur  = 14;
+      ctx.beginPath();
+      ctx.moveTo(blade[i-1].x, blade[i-1].y);
+      ctx.lineTo(blade[i].x,   blade[i].y);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // pop texts
+  popTexts.forEach(t => {
+    ctx.save();
+    ctx.globalAlpha = t.life;
+    ctx.fillStyle   = t.col;
+    ctx.shadowColor = t.col; ctx.shadowBlur = 14;
+    ctx.font        = `bold ${W*0.065}px Fredoka One`;
+    ctx.textAlign   = 'center';
+    ctx.fillText(t.txt, t.x, t.y);
+    ctx.restore();
+  });
+
+  // HUD
+  const hudY = H * 0.05;
+  ctx.shadowBlur = 0;
+
+  // score
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#ff6b35'; ctx.shadowBlur = 10;
+  ctx.font = `${W*0.06}px Fredoka One`;
+  ctx.textAlign = 'left';
+  ctx.fillText(`🍎 ${score}`, W*0.04, hudY);
+
+  // lives
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('❤'.repeat(lives) + '🖤'.repeat(3-lives), W*0.97, hudY);
+
+  // miss bar
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff333388';
+  ctx.font = `${W*0.038}px Fredoka One`;
+  ctx.fillText('✕'.repeat(missed) + '○'.repeat(3-missed), W*0.5, hudY + W*0.065);
+
+  ctx.shadowBlur = 0;
+}
+
+// ── end ───────────────────────────────────────────
+function endGame() {
+  cancelAnimationFrame(raf);
+  const msg = score>=35?'SLICE MASTER 🏆':score>=20?'GREAT NINJA ⚔️':score>=10?'GOOD SLICER 🍊':'KEEP TRAINING 🍎';
+  OL.innerHTML = `
+    <div style="font-size:72px">🍉</div>
+    <h1 style="color:#ff6b35;text-shadow:0 0 25px #ff6b35">GAME OVER</h1>
+    <p style="font-size:clamp(20px,6vw,30px);color:#ffdd00;text-shadow:0 0 15px #ffdd00">${score} SLICED</p>
+    <p>${msg}</p>
+    <button class="play-btn" onclick="startGame()">PLAY AGAIN</button>
+  `;
+  OL.style.display = 'flex';
+}
+
+// ── loop ──────────────────────────────────────────
+function loop() {
+  if (running) update();
+  draw();
+  raf = requestAnimationFrame(loop);
+}
+
+// ── touch input ───────────────────────────────────
+function getXY(e, touch) {
+  const r = canvas.getBoundingClientRect();
+  const scaleX = W / r.width;
+  const scaleY = H / r.height;
+  const src = touch ? e.changedTouches[0] : e;
+  return {
+    x: (src.clientX - r.left) * scaleX,
+    y: (src.clientY - r.top)  * scaleY
+  };
+}
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const pt = getXY(e, true);
+  lastPt = pt;
+  blade  = [pt];
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (!running) return;
+  const pt = getXY(e, true);
+  if (lastPt) trySlice(lastPt.x, lastPt.y, pt.x, pt.y);
+  blade.push(pt);
+  if (blade.length > 20) blade.shift();
+  lastPt = pt;
+}, { passive: false });
+
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  lastPt = null;
+  blade  = [];
+}, { passive: false });
+
+// mouse fallback
+let mdown = false;
+canvas.addEventListener('mousedown', e => {
+  mdown = true;
+  const pt = getXY(e, false);
+  lastPt = pt; blade = [pt];
+});
+canvas.addEventListener('mousemove', e => {
+  if (!mdown || !running) return;
+  const pt = getXY(e, false);
+  if (lastPt) trySlice(lastPt.x, lastPt.y, pt.x, pt.y);
+  blade.push(pt);
+  if (blade.length > 20) blade.shift();
+  lastPt = pt;
+});
+canvas.addEventListener('mouseup', () => { mdown = false; lastPt = null; blade = []; });
+
+// draw idle screen
+ctx.fillStyle = '#111';
+ctx.fillRect(0, 0, W, H);
+</script>
+</body>
+</html>
